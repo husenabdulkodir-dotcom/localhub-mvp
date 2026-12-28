@@ -171,7 +171,7 @@ class MainActivity : Activity() {
         callCard.addView(callRow)
 
         val callExtraRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(6), 0, 0) }
-        profileBtn = makeBtn("Profil: Jalan (NS ON)", "#0284C7").apply {
+        profileBtn = makeBtn("Profil: Jalan (AEC+NS ON)", "#0284C7").apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(4) }
             setOnClickListener { toggleProfileMode() }
         }
@@ -356,7 +356,7 @@ class MainActivity : Activity() {
         muteBtn.background = rounded(if (st.muted) "#B45309" else "#475569")
 
         val musicOn = if (st.running) st.musicMode else selectedMusicMode
-        profileBtn.text = if (musicOn) "Profil: Musik (NS OFF)" else "Profil: Jalan (NS ON)"
+        profileBtn.text = if (musicOn) "Profil: Musik (AEC+NS OFF)" else "Profil: Jalan (AEC+NS ON)"
         profileBtn.background = rounded(if (musicOn) "#7C3AED" else "#0284C7")
 
         val routeNow = if (st.running) st.routeMode else selectedRouteMode

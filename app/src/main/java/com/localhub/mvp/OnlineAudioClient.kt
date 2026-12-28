@@ -63,11 +63,14 @@ class OnlineAudioClient {
 
     private val running = AtomicBoolean(false)
     private val connGen = AtomicInteger(0)
+    private val recLock = Any()
     private val trackLock = Any()
 
     @Volatile var isMuted: Boolean = false
     @Volatile var isMusicMode: Boolean = false
         private set
+    @Volatile private var activeMusicMode: Boolean = false
+    @Volatile private var activeSource: Int = MediaRecorder.AudioSource.VOICE_COMMUNICATION
     @Volatile private var ws: WebSocketClient? = null
     private var recorder: AudioRecord? = null
     private var player: AudioTrack? = null
@@ -75,15 +78,84 @@ class OnlineAudioClient {
     private var ns: NoiseSuppressor? = null
     private var recordThread: Thread? = null
     private var targetUrl: String = ""
+    private var recBufSize: Int = 0
+    private var lastMicError: String = ""
     private var statusCb: (String) -> Unit = {}
 
     val isRunning: Boolean get() = running.get()
 
     fun setMusicMode(enabled: Boolean) {
         isMusicMode = enabled
-        try {
-            ns?.enabled = !enabled
-        } catch (_: Exception) {}
+    }
+
+    private fun profileTag(): String = if (activeMusicMode) {
+        if (activeSource == MediaRecorder.AudioSource.MIC) "Musik: MIC, AEC/NS OFF"
+        else "Musik: fallback, AEC/NS OFF"
+    } else {
+        "Jalan: AEC+NS ON"
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun openRecorderLocked(musicMode: Boolean): Boolean {
+        val sources = if (musicMode) {
+            intArrayOf(MediaRecorder.AudioSource.MIC, MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+        } else {
+            intArrayOf(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+        }
+        lastMicError = ""
+        for (src in sources) {
+            var candidate: AudioRecord? = null
+            var newAec: AcousticEchoCanceler? = null
+            var newNs: NoiseSuppressor? = null
+            try {
+                val rec = AudioRecord(
+                    src,
+                    SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    recBufSize
+                )
+                candidate = rec
+                if (rec.state != AudioRecord.STATE_INITIALIZED) {
+                    rec.release()
+                    candidate = null
+                    lastMicError = "init gagal (source=$src)"
+                    continue
+                }
+                if (AcousticEchoCanceler.isAvailable()) {
+                    newAec = try {
+                        AcousticEchoCanceler.create(rec.audioSessionId)?.apply { enabled = !musicMode }
+                    } catch (_: Exception) { null }
+                }
+                if (NoiseSuppressor.isAvailable()) {
+                    newNs = try {
+                        NoiseSuppressor.create(rec.audioSessionId)?.apply { enabled = !musicMode }
+                    } catch (_: Exception) { null }
+                }
+                rec.startRecording()
+                recorder = rec
+                aec = newAec
+                ns = newNs
+                activeSource = src
+                return true
+            } catch (e: Exception) {
+                lastMicError = e.message ?: "error mic"
+                try { newAec?.release() } catch (_: Exception) {}
+                try { newNs?.release() } catch (_: Exception) {}
+                try { candidate?.release() } catch (_: Exception) {}
+            }
+        }
+        return false
+    }
+
+    private fun releaseRecorderLocked() {
+        try { aec?.release() } catch (_: Exception) {}
+        aec = null
+        try { ns?.release() } catch (_: Exception) {}
+        ns = null
+        try { recorder?.stop() } catch (_: Exception) {}
+        try { recorder?.release() } catch (_: Exception) {}
+        recorder = null
     }
 
     @SuppressLint("MissingPermission")
@@ -91,6 +163,7 @@ class OnlineAudioClient {
         if (running.get()) stop()
         targetUrl = wsUrl
         isMusicMode = musicMode
+        activeMusicMode = musicMode
         statusCb = onStatus
         running.set(true)
 
@@ -106,29 +179,17 @@ class OnlineAudioClient {
             return
         }
 
-        val recBuf = maxOf(minRec * 2, FRAME_SAMPLES * 4)
+        recBufSize = maxOf(minRec * 2, FRAME_SAMPLES * 4)
         val playBuf = maxOf(minPlay * 2, FRAME_SAMPLES * 6)
 
-        try {
-            val rec = AudioRecord(
-                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT, recBuf
-            )
-            if (rec.state != AudioRecord.STATE_INITIALIZED) {
-                rec.release()
-                running.set(false)
-                onStatus("Gagal membuka mikrofon")
-                return
-            }
-            recorder = rec
-            if (AcousticEchoCanceler.isAvailable()) {
-                aec = AcousticEchoCanceler.create(rec.audioSessionId)?.apply { enabled = true }
-            }
-            if (NoiseSuppressor.isAvailable()) {
-                ns = NoiseSuppressor.create(rec.audioSessionId)?.apply { enabled = !isMusicMode }
-            }
+        val recOk = synchronized(recLock) { openRecorderLocked(isMusicMode) }
+        if (!recOk) {
+            running.set(false)
+            onStatus("Gagal membuka mikrofon: $lastMicError")
+            return
+        }
 
+        try {
             val trk = AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
@@ -150,7 +211,6 @@ class OnlineAudioClient {
                 player = trk
                 trk.play()
             }
-            rec.startRecording()
         } catch (e: Exception) {
             stop()
             onStatus("Error audio online: ${e.message}")
@@ -163,7 +223,38 @@ class OnlineAudioClient {
         recordThread = thread(isDaemon = true, name = "lh-online-rec") {
             val pcm = ShortArray(FRAME_SAMPLES)
             while (running.get()) {
-                val rec = recorder ?: break
+                val desired = isMusicMode
+                if (desired != activeMusicMode) {
+                    val swapped = synchronized(recLock) {
+                        if (!running.get()) return@synchronized false
+                        releaseRecorderLocked()
+                        val opened = openRecorderLocked(desired)
+                        if (opened) {
+                            activeMusicMode = desired
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (!swapped) {
+                        try { Thread.sleep(200L) } catch (_: Exception) { break }
+                        continue
+                    }
+                    if (ws?.isOpen == true) {
+                        statusCb("Online: aktif (${profileTag()})")
+                    }
+                }
+                val rec = synchronized(recLock) { recorder }
+                if (rec == null) {
+                    val reopened = synchronized(recLock) {
+                        if (!running.get()) return@synchronized false
+                        openRecorderLocked(desired).also { if (it) activeMusicMode = desired }
+                    }
+                    if (!reopened) {
+                        try { Thread.sleep(200L) } catch (_: Exception) { break }
+                    }
+                    continue
+                }
                 val n = try { rec.read(pcm, 0, FRAME_SAMPLES) } catch (_: Exception) { -1 }
                 if (n <= 0) continue
                 if (isMuted) continue
@@ -181,7 +272,9 @@ class OnlineAudioClient {
         try {
             val client = object : WebSocketClient(URI(targetUrl)) {
                 override fun onOpen(handshakedata: ServerHandshake?) {
-                    if (myGen == connGen.get()) statusCb("Online: aktif (terhubung relay)")
+                    if (myGen == connGen.get()) {
+                        statusCb("Online: aktif (${profileTag()})")
+                    }
                 }
 
                 override fun onMessage(message: String?) {}
@@ -235,13 +328,13 @@ class OnlineAudioClient {
         connGen.incrementAndGet()
         try { ws?.close() } catch (_: Exception) {}
         ws = null
-        try { recordThread?.interrupt() } catch (_: Exception) {}
+        val t = recordThread
         recordThread = null
-        try { aec?.release() } catch (_: Exception) {}; aec = null
-        try { ns?.release() } catch (_: Exception) {}; ns = null
-        try { recorder?.stop() } catch (_: Exception) {}
-        try { recorder?.release() } catch (_: Exception) {}
-        recorder = null
+        if (t != null && t !== Thread.currentThread()) {
+            try { t.interrupt() } catch (_: Exception) {}
+            try { t.join(200) } catch (_: Exception) {}
+        }
+        synchronized(recLock) { releaseRecorderLocked() }
         synchronized(trackLock) {
             try { player?.stop() } catch (_: Exception) {}
             try { player?.release() } catch (_: Exception) {}
