@@ -3,14 +3,13 @@ package com.localhub.mvp
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
-import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.media.AudioManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.text.InputType
 import android.view.Gravity
@@ -45,13 +44,14 @@ import kotlin.math.abs
 
 class MainActivity : Activity() {
     companion object {
-        private const val REQ_AUDIO_PERM = 101
+        private const val REQ_CALL_PERMS = 101
         private const val REQ_PICK_MUSIC = 102
         private const val HTTP_PORT = 8080
         private const val WS_PORT = 8081
     }
 
     private var isHost = true
+    private var callModeOnline = false
     private var myIp = "127.0.0.1"
     private var currentTrackId = -1
     private var watchMode = WatchMode.EXO
@@ -60,7 +60,6 @@ class MainActivity : Activity() {
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
 
-    private lateinit var intercom: UdpIntercom
     private var httpServer: LocalMusicHttpServer? = null
     private var wsServer: SyncWsServer? = null
     private var wsClient: SyncWsClient? = null
@@ -76,9 +75,13 @@ class MainActivity : Activity() {
     private lateinit var clientBtn: Button
     private lateinit var hostIpInput: EditText
     private lateinit var wsUrlInput: EditText
+    private lateinit var roomCodeInput: EditText
     private lateinit var connectBtn: Button
+    private lateinit var callOfflineBtn: Button
+    private lateinit var callOnlineBtn: Button
     private lateinit var callToggleBtn: Button
     private lateinit var muteBtn: Button
+    private lateinit var speakerBtn: Button
     private lateinit var pickMusicBtn: Button
     private lateinit var trackListBox: LinearLayout
     private lateinit var videoUrlInput: EditText
@@ -89,13 +92,27 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         myIp = NetworkUtils.getLocalIpAddress()
-        intercom = UdpIntercom(getSystemService(Context.AUDIO_SERVICE) as? AudioManager)
         audioPlayer = ExoPlayer.Builder(this).build()
         videoPlayer = ExoPlayer.Builder(this).build()
         buildUi()
         setupVideoPlayerListener()
         setupWebView()
         applyModeUi()
+        applyCallModeUi()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        CallForegroundService.listener = { running, online, muted, speaker, status ->
+            applyCallStateUi(running, online, muted, speaker, status)
+        }
+        applyCallStateUi(
+            CallForegroundService.isRunning,
+            CallForegroundService.isOnline,
+            CallForegroundService.isMuted,
+            CallForegroundService.isSpeakerOn,
+            CallForegroundService.lastStatus
+        )
     }
 
     private fun buildUi() {
@@ -122,31 +139,47 @@ class MainActivity : Activity() {
         netCard.addView(makeLabel("IP Host (untuk Telepon & Musik Offline)"))
         hostIpInput = makeInput("192.168.43.1", InputType.TYPE_CLASS_TEXT).apply { setText("192.168.43.1") }
         netCard.addView(hostIpInput)
-        netCard.addView(makeLabel("URL WebSocket Sync (kosong = otomatis dari IP Host)"))
-        wsUrlInput = makeInput("ws://192.168.43.1:$WS_PORT atau wss://server-kamu", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
+        netCard.addView(makeLabel("URL Server Relay Online (wss://..., kosong = otomatis LAN)"))
+        wsUrlInput = makeInput("wss://relay-kamu.domain", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
         netCard.addView(wsUrlInput)
+        netCard.addView(makeLabel("Kode Room Online (samakan di kedua HP)"))
+        roomCodeInput = makeInput("localhub1", InputType.TYPE_CLASS_TEXT).apply { setText("localhub1") }
+        netCard.addView(roomCodeInput)
         connectBtn = makeBtn("Mulai Host Server", "#10B981").apply { setOnClickListener { startNetwork() } }
         netCard.addView(connectBtn)
         statusTv = TextView(this).apply { text = "Status: Belum aktif"; textSize = 12f; setTextColor(Color.parseColor("#CBD5E1")); setPadding(0, dp(6), 0, 0) }
         netCard.addView(statusTv); root.addView(netCard)
 
         val callCard = makeCard()
-        callCard.addView(makeSectionTitle("2. Teleponan Offline (UDP Hotspot)"))
+        callCard.addView(makeSectionTitle("2. Telepon (Background + Layar Mati)"))
+        val callModeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, 0, 0, dp(6)) }
+        callOfflineBtn = makeBtn("Offline (UDP Hotspot)", "#3B82F6").apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(4) }
+            setOnClickListener { callModeOnline = false; applyCallModeUi() }
+        }
+        callOnlineBtn = makeBtn("Online (Relay wss://)", "#334155").apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(4) }
+            setOnClickListener { callModeOnline = true; applyCallModeUi() }
+        }
+        callModeRow.addView(callOfflineBtn); callModeRow.addView(callOnlineBtn); callCard.addView(callModeRow)
+
         val callRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         callToggleBtn = makeBtn("Mulai Telepon", "#2563EB").apply {
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(6) }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f).apply { rightMargin = dp(4) }
             setOnClickListener { toggleCall() }
         }
         muteBtn = makeBtn("Mic: ON", "#475569").apply {
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(6) }
-            setOnClickListener {
-                intercom.isMuted = !intercom.isMuted
-                text = if (intercom.isMuted) "Mic: MUTE" else "Mic: ON"
-                background = rounded(if (intercom.isMuted) "#B45309" else "#475569")
-            }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(3); rightMargin = dp(3) }
+            setOnClickListener { sendCallServiceAction(CallForegroundService.ACTION_TOGGLE_MUTE) }
         }
-        callRow.addView(callToggleBtn); callRow.addView(muteBtn); callCard.addView(callRow)
-        callStatusTv = TextView(this).apply { text = "Status telepon: Standby"; textSize = 12f; setTextColor(Color.parseColor("#CBD5E1")); setPadding(0, dp(6), 0, 0) }
+        speakerBtn = makeBtn("Speaker: ON", "#0D9488").apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(4) }
+            setOnClickListener { sendCallServiceAction(CallForegroundService.ACTION_TOGGLE_SPEAKER) }
+        }
+        callRow.addView(callToggleBtn); callRow.addView(muteBtn); callRow.addView(speakerBtn)
+        callCard.addView(callRow)
+        callCard.addView(makeLabel("Tetap aktif walau app ditutup atau layar mati. Akhiri lewat tombol Tutup Telepon."))
+        callStatusTv = TextView(this).apply { text = "Status telepon: Standby"; textSize = 12f; setTextColor(Color.parseColor("#CBD5E1")); setPadding(0, dp(4), 0, 0) }
         callCard.addView(callStatusTv); root.addView(callCard)
 
         val musicCard = makeCard()
@@ -188,7 +221,7 @@ class MainActivity : Activity() {
 
         val videoCard = makeCard()
         videoCard.addView(makeSectionTitle("4. Watch Party Universal (Online)"))
-        videoCard.addView(makeLabel("Link YouTube, Loklok web, .mp4, .m3u8, atau situs video"))
+        videoCard.addView(makeLabel("Link YouTube, .mp4, .m3u8, atau situs video HTML5"))
         videoUrlInput = makeInput("Tempel link YouTube / web / .mp4 / .m3u8", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
         videoCard.addView(videoUrlInput)
         videoCard.addView(makeBtn("Load & Sinkron ke Semua", "#3B82F6").apply {
@@ -291,24 +324,53 @@ class MainActivity : Activity() {
     private fun applyModeUi() {
         hostBtn.background = rounded(if (isHost) "#3B82F6" else "#334155")
         clientBtn.background = rounded(if (!isHost) "#3B82F6" else "#334155")
-        connectBtn.text = if (isHost) "Mulai Host Server" else "Sambungkan ke Host"
+        connectBtn.text = if (isHost) "Mulai Host Server / Relay" else "Sambungkan ke Host / Relay"
         pickMusicBtn.isEnabled = isHost
         pickMusicBtn.alpha = if (isHost) 1f else 0.45f
         hostIpInput.isEnabled = !isHost
         if (isHost) { myIp = NetworkUtils.getLocalIpAddress(); hostIpInput.setText(myIp) }
     }
 
+    private fun applyCallModeUi() {
+        callOfflineBtn.background = rounded(if (!callModeOnline) "#3B82F6" else "#334155")
+        callOnlineBtn.background = rounded(if (callModeOnline) "#3B82F6" else "#334155")
+    }
+
+    private fun applyCallStateUi(running: Boolean, online: Boolean, muted: Boolean, speaker: Boolean, status: String) {
+        if (running) {
+            callModeOnline = online
+            applyCallModeUi()
+        }
+        callOfflineBtn.isEnabled = !running
+        callOnlineBtn.isEnabled = !running
+        callOfflineBtn.alpha = if (running) 0.5f else 1f
+        callOnlineBtn.alpha = if (running) 0.5f else 1f
+        callToggleBtn.text = if (running) "Tutup Telepon" else "Mulai Telepon"
+        callToggleBtn.background = rounded(if (running) "#EF4444" else "#2563EB")
+        muteBtn.text = if (muted) "Mic: MUTE" else "Mic: ON"
+        muteBtn.background = rounded(if (muted) "#B45309" else "#475569")
+        speakerBtn.text = if (speaker) "Speaker: ON" else "Earpiece"
+        speakerBtn.background = rounded(if (speaker) "#0D9488" else "#475569")
+        callStatusTv.text = "Status telepon: $status"
+    }
+
     private fun startNetwork() {
         stopNetworkOnly()
+        val customWs = wsUrlInput.text.toString().trim()
+        val room = roomCodeInput.text.toString().trim().ifEmpty { "localhub1" }
+        if (customWs.isNotEmpty()) {
+            val syncUrl = OnlineAudioClient.buildChannelUrl(customWs, room, "sync")
+            statusTv.text = "Menyambungkan Relay Online ($room)..."
+            connectWsClient(syncUrl)
+            return
+        }
         if (isHost) {
             myIp = NetworkUtils.getLocalIpAddress()
             hostIpInput.setText(myIp)
             httpServer = LocalMusicHttpServer(contentResolver, HTTP_PORT).also { srv ->
                 srv.start { err -> runOnUiThread { statusTv.text = err } }
             }
-            val customWs = wsUrlInput.text.toString().trim()
-            if (customWs.isNotEmpty()) connectWsClient(customWs)
-            else wsServer = SyncWsServer(
+            wsServer = SyncWsServer(
                 port = WS_PORT,
                 onMessageText = { msg -> runOnUiThread { handleSyncMessage(msg) } },
                 onClientCount = { count -> runOnUiThread { statusTv.text = "Host aktif | IP: $myIp | Client terhubung: $count" } },
@@ -317,7 +379,7 @@ class MainActivity : Activity() {
             statusTv.text = "Host aktif | IP: $myIp | HTTP:$HTTP_PORT WS:$WS_PORT"
         } else {
             val hostIp = hostIpInput.text.toString().trim()
-            val wsUrl = wsUrlInput.text.toString().trim().ifEmpty { "ws://$hostIp:$WS_PORT" }
+            val wsUrl = "ws://$hostIp:$WS_PORT"
             statusTv.text = "Menyambungkan ke $wsUrl ..."
             connectWsClient(wsUrl)
             loadPlaylistFromHost()
@@ -342,33 +404,73 @@ class MainActivity : Activity() {
     }
 
     private fun toggleCall() {
-        if (intercom.isRunning) {
-            intercom.stop(); callToggleBtn.text = "Mulai Telepon"; callToggleBtn.background = rounded("#2563EB")
-            callStatusTv.text = "Status telepon: Berhenti"; return
+        if (CallForegroundService.isRunning) {
+            sendCallServiceAction(CallForegroundService.ACTION_STOP)
+            return
         }
+        val needPerms = mutableListOf<String>()
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_AUDIO_PERM); return
+            needPerms.add(Manifest.permission.RECORD_AUDIO)
         }
-        startCallNow()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            needPerms.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (needPerms.isNotEmpty()) {
+            requestPermissions(needPerms.toTypedArray(), REQ_CALL_PERMS)
+            return
+        }
+        startCallServiceNow()
     }
 
-    private fun startCallNow() {
-        val targetIp = hostIpInput.text.toString().trim()
-        if (!isHost && targetIp.isEmpty()) { toast("Isi IP Host dulu"); return }
-        intercom.start(isHost, targetIp) { msg -> runOnUiThread { callStatusTv.text = msg } }
-        callToggleBtn.text = "Tutup Telepon"; callToggleBtn.background = rounded("#EF4444")
+    private fun startCallServiceNow() {
+        val intent = Intent(this, CallForegroundService::class.java)
+        if (callModeOnline) {
+            val baseWs = wsUrlInput.text.toString().trim()
+            val room = roomCodeInput.text.toString().trim().ifEmpty { "localhub1" }
+            if (!baseWs.startsWith("ws://") && !baseWs.startsWith("wss://")) {
+                toast("Isi URL Server Relay Online (wss://...) di Kartu 1 dulu")
+                return
+            }
+            val audioUrl = OnlineAudioClient.buildChannelUrl(baseWs, room, "audio")
+            intent.action = CallForegroundService.ACTION_START_ONLINE
+            intent.putExtra(CallForegroundService.EXTRA_WS_URL, audioUrl)
+            intent.putExtra(CallForegroundService.EXTRA_ROOM, room)
+        } else {
+            val targetIp = hostIpInput.text.toString().trim()
+            if (!isHost && targetIp.isEmpty()) {
+                toast("Isi IP Host dulu")
+                return
+            }
+            intent.action = CallForegroundService.ACTION_START_OFFLINE
+            intent.putExtra(CallForegroundService.EXTRA_IS_HOST, isHost)
+            intent.putExtra(CallForegroundService.EXTRA_HOST_IP, targetIp)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(intent)
+        else startService(intent)
+    }
+
+    private fun sendCallServiceAction(action: String) {
+        if (!CallForegroundService.isRunning && action != CallForegroundService.ACTION_STOP) {
+            toast("Tekan Mulai Telepon dulu")
+            return
+        }
+        startService(Intent(this, CallForegroundService::class.java).apply { this.action = action })
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == REQ_AUDIO_PERM) {
-            if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) startCallNow()
-            else toast("Izin mikrofon diperlukan untuk telepon offline")
+        if (requestCode == REQ_CALL_PERMS) {
+            val audioIdx = permissions.indexOf(Manifest.permission.RECORD_AUDIO)
+            val audioGranted = if (audioIdx >= 0) grantResults.getOrNull(audioIdx) == PackageManager.PERMISSION_GRANTED
+                else checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+            if (audioGranted) startCallServiceNow()
+            else toast("Izin mikrofon diperlukan untuk telepon")
         }
     }
 
     private fun pickMusicFiles() {
-        if (httpServer == null) { toast("Klik 'Mulai Host Server' dulu"); return }
+        if (httpServer == null) { toast("Klik 'Mulai Host Server' dulu (mode LAN)"); return }
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE); type = "audio/*"
             putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true); addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -686,8 +788,9 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        CallForegroundService.listener = null
         super.onDestroy()
         webView.loadUrl("about:blank"); webView.destroy()
-        intercom.stop(); stopNetworkOnly(); audioPlayer.release(); videoPlayer.release()
+        stopNetworkOnly(); audioPlayer.release(); videoPlayer.release()
     }
 }
