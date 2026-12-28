@@ -52,6 +52,8 @@ class MainActivity : Activity() {
 
     private var isHost = true
     private var callModeOnline = false
+    private var selectedMusicMode = false
+    private var selectedRouteMode = CallForegroundService.ROUTE_AUTO
     private var myIp = "127.0.0.1"
     private var currentTrackId = -1
     private var watchMode = WatchMode.EXO
@@ -81,6 +83,7 @@ class MainActivity : Activity() {
     private lateinit var callOnlineBtn: Button
     private lateinit var callToggleBtn: Button
     private lateinit var muteBtn: Button
+    private lateinit var profileBtn: Button
     private lateinit var speakerBtn: Button
     private lateinit var pickMusicBtn: Button
     private lateinit var trackListBox: LinearLayout
@@ -103,16 +106,8 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        CallForegroundService.listener = { running, online, muted, speaker, status ->
-            applyCallStateUi(running, online, muted, speaker, status)
-        }
-        applyCallStateUi(
-            CallForegroundService.isRunning,
-            CallForegroundService.isOnline,
-            CallForegroundService.isMuted,
-            CallForegroundService.isSpeakerOn,
-            CallForegroundService.lastStatus
-        )
+        CallForegroundService.listener = { st -> applyCallStateUi(st) }
+        applyCallStateUi(CallForegroundService.currentState())
     }
 
     private fun buildUi() {
@@ -165,20 +160,28 @@ class MainActivity : Activity() {
 
         val callRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         callToggleBtn = makeBtn("Mulai Telepon", "#2563EB").apply {
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f).apply { rightMargin = dp(4) }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f).apply { rightMargin = dp(4) }
             setOnClickListener { toggleCall() }
         }
         muteBtn = makeBtn("Mic: ON", "#475569").apply {
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(3); rightMargin = dp(3) }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(4) }
             setOnClickListener { sendCallServiceAction(CallForegroundService.ACTION_TOGGLE_MUTE) }
         }
-        speakerBtn = makeBtn("Speaker: ON", "#0D9488").apply {
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(4) }
-            setOnClickListener { sendCallServiceAction(CallForegroundService.ACTION_TOGGLE_SPEAKER) }
-        }
-        callRow.addView(callToggleBtn); callRow.addView(muteBtn); callRow.addView(speakerBtn)
+        callRow.addView(callToggleBtn); callRow.addView(muteBtn)
         callCard.addView(callRow)
-        callCard.addView(makeLabel("Tetap aktif walau app ditutup atau layar mati. Akhiri lewat tombol Tutup Telepon."))
+
+        val callExtraRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(6), 0, 0) }
+        profileBtn = makeBtn("Profil: Jalan (NS ON)", "#0284C7").apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(4) }
+            setOnClickListener { toggleProfileMode() }
+        }
+        speakerBtn = makeBtn("Audio: Auto", "#059669").apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(4) }
+            setOnClickListener { cycleRouteMode() }
+        }
+        callExtraRow.addView(profileBtn); callExtraRow.addView(speakerBtn)
+        callCard.addView(callExtraRow)
+        callCard.addView(makeLabel("Tombol headset/BT: Play/Pause=Mute, Next=Profil, Prev=Audio, Stop=Tutup."))
         callStatusTv = TextView(this).apply { text = "Status telepon: Standby"; textSize = 12f; setTextColor(Color.parseColor("#CBD5E1")); setPadding(0, dp(4), 0, 0) }
         callCard.addView(callStatusTv); root.addView(callCard)
 
@@ -336,22 +339,42 @@ class MainActivity : Activity() {
         callOnlineBtn.background = rounded(if (callModeOnline) "#3B82F6" else "#334155")
     }
 
-    private fun applyCallStateUi(running: Boolean, online: Boolean, muted: Boolean, speaker: Boolean, status: String) {
-        if (running) {
-            callModeOnline = online
+    private fun applyCallStateUi(st: CallUiState) {
+        if (st.running) {
+            callModeOnline = st.online
+            selectedMusicMode = st.musicMode
+            selectedRouteMode = st.routeMode
             applyCallModeUi()
         }
-        callOfflineBtn.isEnabled = !running
-        callOnlineBtn.isEnabled = !running
-        callOfflineBtn.alpha = if (running) 0.5f else 1f
-        callOnlineBtn.alpha = if (running) 0.5f else 1f
-        callToggleBtn.text = if (running) "Tutup Telepon" else "Mulai Telepon"
-        callToggleBtn.background = rounded(if (running) "#EF4444" else "#2563EB")
-        muteBtn.text = if (muted) "Mic: MUTE" else "Mic: ON"
-        muteBtn.background = rounded(if (muted) "#B45309" else "#475569")
-        speakerBtn.text = if (speaker) "Speaker: ON" else "Earpiece"
-        speakerBtn.background = rounded(if (speaker) "#0D9488" else "#475569")
-        callStatusTv.text = "Status telepon: $status"
+        callOfflineBtn.isEnabled = !st.running
+        callOnlineBtn.isEnabled = !st.running
+        callOfflineBtn.alpha = if (st.running) 0.5f else 1f
+        callOnlineBtn.alpha = if (st.running) 0.5f else 1f
+        callToggleBtn.text = if (st.running) "Tutup Telepon" else "Mulai Telepon"
+        callToggleBtn.background = rounded(if (st.running) "#EF4444" else "#2563EB")
+        muteBtn.text = if (st.muted) "Mic: MUTE" else "Mic: ON"
+        muteBtn.background = rounded(if (st.muted) "#B45309" else "#475569")
+
+        val musicOn = if (st.running) st.musicMode else selectedMusicMode
+        profileBtn.text = if (musicOn) "Profil: Musik (NS OFF)" else "Profil: Jalan (NS ON)"
+        profileBtn.background = rounded(if (musicOn) "#7C3AED" else "#0284C7")
+
+        val routeNow = if (st.running) st.routeMode else selectedRouteMode
+        val routeText = when {
+            !st.running -> CallForegroundService.routeModeName(routeNow)
+            routeNow == CallForegroundService.ROUTE_AUTO -> "Auto (${st.activeRoute})"
+            else -> st.activeRoute
+        }
+        speakerBtn.text = "Audio: $routeText"
+        speakerBtn.background = rounded(
+            when (routeNow) {
+                CallForegroundService.ROUTE_BLUETOOTH -> "#2563EB"
+                CallForegroundService.ROUTE_SPEAKER -> "#0D9488"
+                CallForegroundService.ROUTE_EARPIECE -> "#475569"
+                else -> "#059669"
+            }
+        )
+        callStatusTv.text = "Status telepon: ${st.status}"
     }
 
     private fun startNetwork() {
@@ -416,6 +439,10 @@ class MainActivity : Activity() {
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             needPerms.add(Manifest.permission.POST_NOTIFICATIONS)
         }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+            needPerms.add(Manifest.permission.BLUETOOTH_CONNECT)
+        }
         if (needPerms.isNotEmpty()) {
             requestPermissions(needPerms.toTypedArray(), REQ_CALL_PERMS)
             return
@@ -446,6 +473,8 @@ class MainActivity : Activity() {
             intent.putExtra(CallForegroundService.EXTRA_IS_HOST, isHost)
             intent.putExtra(CallForegroundService.EXTRA_HOST_IP, targetIp)
         }
+        intent.putExtra(CallForegroundService.EXTRA_MUSIC_MODE, selectedMusicMode)
+        intent.putExtra(CallForegroundService.EXTRA_ROUTE_MODE, selectedRouteMode)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(intent)
         else startService(intent)
     }
@@ -456,6 +485,24 @@ class MainActivity : Activity() {
             return
         }
         startService(Intent(this, CallForegroundService::class.java).apply { this.action = action })
+    }
+
+    private fun toggleProfileMode() {
+        if (CallForegroundService.isRunning) {
+            sendCallServiceAction(CallForegroundService.ACTION_TOGGLE_MUSIC_MODE)
+        } else {
+            selectedMusicMode = !selectedMusicMode
+            applyCallStateUi(CallForegroundService.currentState())
+        }
+    }
+
+    private fun cycleRouteMode() {
+        if (CallForegroundService.isRunning) {
+            sendCallServiceAction(CallForegroundService.ACTION_CYCLE_ROUTE)
+        } else {
+            selectedRouteMode = CallForegroundService.nextRouteMode(selectedRouteMode)
+            applyCallStateUi(CallForegroundService.currentState())
+        }
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {

@@ -66,6 +66,8 @@ class OnlineAudioClient {
     private val trackLock = Any()
 
     @Volatile var isMuted: Boolean = false
+    @Volatile var isMusicMode: Boolean = false
+        private set
     @Volatile private var ws: WebSocketClient? = null
     private var recorder: AudioRecord? = null
     private var player: AudioTrack? = null
@@ -77,10 +79,18 @@ class OnlineAudioClient {
 
     val isRunning: Boolean get() = running.get()
 
+    fun setMusicMode(enabled: Boolean) {
+        isMusicMode = enabled
+        try {
+            ns?.enabled = !enabled
+        } catch (_: Exception) {}
+    }
+
     @SuppressLint("MissingPermission")
-    fun start(wsUrl: String, onStatus: (String) -> Unit) {
+    fun start(wsUrl: String, musicMode: Boolean = false, onStatus: (String) -> Unit) {
         if (running.get()) stop()
         targetUrl = wsUrl
+        isMusicMode = musicMode
         statusCb = onStatus
         running.set(true)
 
@@ -116,7 +126,7 @@ class OnlineAudioClient {
                 aec = AcousticEchoCanceler.create(rec.audioSessionId)?.apply { enabled = true }
             }
             if (NoiseSuppressor.isAvailable()) {
-                ns = NoiseSuppressor.create(rec.audioSessionId)?.apply { enabled = true }
+                ns = NoiseSuppressor.create(rec.audioSessionId)?.apply { enabled = !isMusicMode }
             }
 
             val trk = AudioTrack.Builder()
