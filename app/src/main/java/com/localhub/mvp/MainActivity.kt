@@ -78,7 +78,7 @@ class MainActivity : Activity() {
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(14), dp(18), dp(14), dp(36)) }
         root.addView(TextView(this).apply { text = "LocalHub MVP"; textSize = 22f; setTypeface(null, Typeface.BOLD); setTextColor(Color.WHITE) })
         root.addView(TextView(this).apply {
-            text = "IP HP kamu: $myIp  \vert{}  HTTP:$HTTP_PORT  WS:$WS_PORT  UDP:${UdpIntercom.PORT}"
+            text = "IP HP kamu: $myIp  |  HTTP:$HTTP_PORT  WS:$WS_PORT  UDP:${UdpIntercom.PORT}"
             textSize = 12f; setTextColor(Color.parseColor("#94A3B8")); setPadding(0, dp(2), 0, dp(10))
         })
 
