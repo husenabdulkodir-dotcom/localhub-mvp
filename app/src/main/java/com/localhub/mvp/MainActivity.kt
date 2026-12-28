@@ -1,6 +1,7 @@
 package com.localhub.mvp
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
@@ -13,14 +14,26 @@ import android.net.Uri
 import android.os.Bundle
 import android.text.InputType
 import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import org.json.JSONArray
@@ -41,12 +54,20 @@ class MainActivity : Activity() {
     private var isHost = true
     private var myIp = "127.0.0.1"
     private var currentTrackId = -1
+    private var watchMode = WatchMode.EXO
+    private var suppressRemoteUntilMs = 0L
+    private var lastDetectedStream = ""
+    private var customView: View? = null
+    private var customViewCallback: WebChromeClient.CustomViewCallback? = null
+
     private lateinit var intercom: UdpIntercom
     private var httpServer: LocalMusicHttpServer? = null
     private var wsServer: SyncWsServer? = null
     private var wsClient: SyncWsClient? = null
     private lateinit var audioPlayer: ExoPlayer
     private lateinit var videoPlayer: ExoPlayer
+    private lateinit var rootScroll: ScrollView
+    private lateinit var fullscreenContainer: FrameLayout
     private lateinit var statusTv: TextView
     private lateinit var callStatusTv: TextView
     private lateinit var musicStatusTv: TextView
@@ -61,7 +82,9 @@ class MainActivity : Activity() {
     private lateinit var pickMusicBtn: Button
     private lateinit var trackListBox: LinearLayout
     private lateinit var videoUrlInput: EditText
+    private lateinit var detectedUrlBtn: Button
     private lateinit var playerView: PlayerView
+    private lateinit var webView: WebView
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -70,11 +93,13 @@ class MainActivity : Activity() {
         audioPlayer = ExoPlayer.Builder(this).build()
         videoPlayer = ExoPlayer.Builder(this).build()
         buildUi()
+        setupVideoPlayerListener()
+        setupWebView()
         applyModeUi()
     }
 
     private fun buildUi() {
-        val scroll = ScrollView(this).apply { setBackgroundColor(Color.parseColor("#0F172A")); isFillViewport = true }
+        rootScroll = ScrollView(this).apply { setBackgroundColor(Color.parseColor("#0F172A")); isFillViewport = true }
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(14), dp(18), dp(14), dp(36)) }
         root.addView(TextView(this).apply { text = "LocalHub MVP"; textSize = 22f; setTypeface(null, Typeface.BOLD); setTextColor(Color.WHITE) })
         root.addView(TextView(this).apply {
@@ -162,44 +187,105 @@ class MainActivity : Activity() {
         musicCard.addView(trackListBox); root.addView(musicCard)
 
         val videoCard = makeCard()
-        videoCard.addView(makeSectionTitle("4. Stream Film / Watch Party (Online)"))
-        videoCard.addView(makeLabel("Link langsung .mp4 atau .m3u8 (HLS)"))
-        videoUrlInput = makeInput("https://.../film.mp4 atau .m3u8", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
+        videoCard.addView(makeSectionTitle("4. Watch Party Universal (Online)"))
+        videoCard.addView(makeLabel("Link YouTube, Loklok web, .mp4, .m3u8, atau situs video"))
+        videoUrlInput = makeInput("Tempel link YouTube / web / .mp4 / .m3u8", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
         videoCard.addView(videoUrlInput)
-        videoCard.addView(makeBtn("Load Film & Sinkron ke Semua", "#3B82F6").apply {
+        videoCard.addView(makeBtn("Load & Sinkron ke Semua", "#3B82F6").apply {
             setOnClickListener {
-                val url = videoUrlInput.text.toString().trim()
-                if (url.isEmpty()) { toast("Masukkan URL .mp4 atau .m3u8 dulu"); return@setOnClickListener }
-                loadVideoLocal(url); sendSync("VIDEO_LOAD|$url")
+                val url = WatchUrlHelper.normalizeUrl(videoUrlInput.text.toString())
+                if (url.isEmpty()) { toast("Masukkan link video dulu"); return@setOnClickListener }
+                videoUrlInput.setText(url)
+                loadVideoAuto(url, null)
+                sendSync("VIDEO_LOAD|$url")
             }
         })
+        val altRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(6), 0, 0) }
+        altRow.addView(makeBtn("Buka Mode Web", "#475569").apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(4) }
+            setOnClickListener {
+                val url = WatchUrlHelper.normalizeUrl(videoUrlInput.text.toString())
+                if (url.isEmpty()) { toast("Masukkan link dulu"); return@setOnClickListener }
+                videoUrlInput.setText(url)
+                loadVideoAuto(url, WatchMode.WEB)
+                sendSync("VIDEO_LOAD_WEB|$url")
+            }
+        })
+        detectedUrlBtn = makeBtn("Pakai ExoPlayer", "#059669").apply {
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(4) }
+            setOnClickListener {
+                if (lastDetectedStream.isNotEmpty()) {
+                    loadVideoAuto(lastDetectedStream, WatchMode.EXO)
+                    sendSync("VIDEO_LOAD_EXO|$lastDetectedStream")
+                }
+            }
+        }
+        altRow.addView(detectedUrlBtn); videoCard.addView(altRow)
+
         val vidCtrlRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(6), 0, 0) }
         vidCtrlRow.addView(makeBtn("Play", "#10B981").apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(3) }
-            setOnClickListener { audioPlayer.pause(); val pos = videoPlayer.currentPosition; videoPlayer.play(); sendSync("VIDEO_PLAY|$pos") }
+            setOnClickListener {
+                withCurrentVideoPosMs { pos ->
+                    audioPlayer.pause(); suppressRemoteUntilMs = System.currentTimeMillis() + 1800L
+                    execPlay(pos); sendSync("VIDEO_PLAY|$pos")
+                }
+            }
         })
         vidCtrlRow.addView(makeBtn("Pause", "#EAB308").apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(3); rightMargin = dp(3) }
-            setOnClickListener { val pos = videoPlayer.currentPosition; videoPlayer.pause(); sendSync("VIDEO_PAUSE|$pos") }
+            setOnClickListener {
+                withCurrentVideoPosMs { pos ->
+                    suppressRemoteUntilMs = System.currentTimeMillis() + 1800L
+                    execPause(pos); sendSync("VIDEO_PAUSE|$pos")
+                }
+            }
         })
         vidCtrlRow.addView(makeBtn("+15s", "#334155").apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(3); rightMargin = dp(3) }
-            setOnClickListener { val pos = videoPlayer.currentPosition + 15_000L; videoPlayer.seekTo(pos); sendSync("VIDEO_SEEK|$pos") }
+            setOnClickListener {
+                withCurrentVideoPosMs { pos ->
+                    val target = pos + 15_000L
+                    suppressRemoteUntilMs = System.currentTimeMillis() + 1800L
+                    execSeek(target); sendSync("VIDEO_SEEK|$target")
+                }
+            }
         })
         vidCtrlRow.addView(makeBtn("Sync", "#6366F1").apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(3) }
-            setOnClickListener { val pos = videoPlayer.currentPosition; sendSync("VIDEO_SEEK|$pos"); toast("Posisi ${pos / 1000}s dikirim") }
+            setOnClickListener {
+                withCurrentVideoPosMs { pos -> sendSync("VIDEO_SEEK|$pos"); toast("Posisi ${pos / 1000}s dikirim") }
+            }
         })
         videoCard.addView(vidCtrlRow)
-        videoStatusTv = TextView(this).apply { text = "Player siap"; textSize = 12f; setTextColor(Color.parseColor("#CBD5E1")); setPadding(0, dp(6), 0, dp(2)) }
+        videoStatusTv = TextView(this).apply { text = "Player siap (Exo / YouTube / Web)"; textSize = 12f; setTextColor(Color.parseColor("#CBD5E1")); setPadding(0, dp(6), 0, dp(2)) }
         videoCard.addView(videoStatusTv)
-        playerView = PlayerView(this).apply {
-            player = videoPlayer
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(230)).apply { topMargin = dp(6) }
+
+        val stage = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(280)).apply { topMargin = dp(6) }
             setBackgroundColor(Color.BLACK)
         }
-        videoCard.addView(playerView); root.addView(videoCard)
-        scroll.addView(root); setContentView(scroll)
+        playerView = PlayerView(this).apply {
+            player = videoPlayer
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            setBackgroundColor(Color.BLACK)
+        }
+        webView = WebView(this).apply {
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            setBackgroundColor(Color.BLACK)
+        }
+        stage.addView(playerView); stage.addView(webView)
+        videoCard.addView(stage); root.addView(videoCard)
+
+        rootScroll.addView(root)
+        fullscreenContainer = FrameLayout(this).apply { visibility = View.GONE; setBackgroundColor(Color.BLACK) }
+        val rootFrame = FrameLayout(this).apply {
+            addView(rootScroll, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            addView(fullscreenContainer, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        }
+        setContentView(rootFrame)
     }
 
     private fun applyModeUi() {
@@ -336,7 +422,7 @@ class MainActivity : Activity() {
 
     private fun playTrackById(id: Int, posMs: Long, broadcast: Boolean, label: String? = null) {
         val ip = if (isHost) "127.0.0.1" else hostIpInput.text.toString().trim()
-        videoPlayer.pause()
+        execPause(-1L)
         if (currentTrackId != id) {
             currentTrackId = id
             audioPlayer.setMediaItem(MediaItem.fromUri("http://$ip:$HTTP_PORT/song/$id"))
@@ -348,9 +434,170 @@ class MainActivity : Activity() {
         if (broadcast) sendSync("MUSIC_PLAY|$id|$posMs")
     }
 
-    private fun loadVideoLocal(url: String) {
-        audioPlayer.pause(); videoPlayer.setMediaItem(MediaItem.fromUri(url)); videoPlayer.prepare()
-        videoStatusTv.text = "Film dimuat: $url"
+    private fun setupVideoPlayerListener() {
+        videoPlayer.addListener(object : Player.Listener {
+            override fun onPlaybackStateChanged(state: Int) {
+                if (watchMode != WatchMode.EXO) return
+                videoStatusTv.text = when (state) {
+                    Player.STATE_BUFFERING -> "[EXO] Buffering video..."
+                    Player.STATE_READY -> "[EXO] Siap putar (${videoPlayer.duration / 1000}s)"
+                    Player.STATE_ENDED -> "[EXO] Video selesai"
+                    else -> videoStatusTv.text
+                }
+            }
+            override fun onPlayerError(error: PlaybackException) {
+                if (watchMode != WatchMode.EXO) return
+                videoStatusTv.text = "[EXO] Gagal: ${error.errorCodeName}. Coba 'Buka Mode Web'."
+            }
+        })
+    }
+
+    @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
+    private fun setupWebView() {
+        webView.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            databaseEnabled = true
+            mediaPlaybackRequiresUserGesture = false
+            mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+            loadWithOverviewMode = true
+            useWideViewPort = true
+            builtInZoomControls = true
+            displayZoomControls = false
+            allowFileAccess = false
+            allowContentAccess = true
+            setSupportMultipleWindows(false)
+            javaScriptCanOpenWindowsAutomatically = false
+            userAgentString = userAgentString.replace("; wv", "")
+        }
+        CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
+        webView.setOnTouchListener { v, _ -> v.parent?.requestDisallowInterceptTouchEvent(true); false }
+        webView.addJavascriptInterface(
+            WatchPartyBridge(
+                onStatusCb = { msg -> runOnUiThread { videoStatusTv.text = "[${watchMode.name}] $msg" } },
+                onReadyCb = { dur -> runOnUiThread { videoStatusTv.text = "[${watchMode.name}] Siap (${dur.toInt()}s)" } },
+                onPlayerEventCb = { act, sec ->
+                    runOnUiThread {
+                        if (System.currentTimeMillis() < suppressRemoteUntilMs) return@runOnUiThread
+                        val posMs = (sec * 1000.0).toLong()
+                        if (act == "PLAY") { audioPlayer.pause(); sendSync("VIDEO_PLAY|$posMs") }
+                        else if (act == "PAUSE") sendSync("VIDEO_PAUSE|$posMs")
+                        else if (act == "SEEK") sendSync("VIDEO_SEEK|$posMs")
+                    }
+                },
+                onYtFailCb = { ytId ->
+                    runOnUiThread {
+                        videoStatusTv.text = "[YT] Embed dibatasi, beralih ke mode Web..."
+                        loadVideoAuto("https://m.youtube.com/watch?v=$ytId", WatchMode.WEB)
+                    }
+                }
+            ),
+            "AndroidBridge"
+        )
+        webView.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                val scheme = request?.url?.scheme?.lowercase() ?: return true
+                if (scheme == "http" || scheme == "https") return false
+                runOnUiThread { videoStatusTv.text = "Link aplikasi ($scheme://) diabaikan" }
+                return true
+            }
+            override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+                val u = request?.url?.toString()
+                if (u != null && watchMode == WatchMode.WEB && WatchUrlHelper.isSniffableStreamUrl(u) && u != lastDetectedStream) {
+                    lastDetectedStream = u
+                    runOnUiThread {
+                        detectedUrlBtn.visibility = View.VISIBLE
+                        detectedUrlBtn.text = "Pakai ExoPlayer (OK)"
+                        videoStatusTv.text = "[WEB] Stream langsung terdeteksi! Bisa coba ExoPlayer."
+                    }
+                }
+                return null
+            }
+            override fun onPageFinished(view: WebView?, url: String?) {
+                if (watchMode == WatchMode.WEB) view?.evaluateJavascript(WatchPartyTemplates.WEB_INJECT_JS, null)
+            }
+            override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
+                if (request?.isForMainFrame == true) {
+                    runOnUiThread { videoStatusTv.text = "[WEB] Gagal memuat: ${error?.description}" }
+                }
+            }
+        }
+        webView.webChromeClient = object : WebChromeClient() {
+            override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                if (customView != null) { callback?.onCustomViewHidden(); return }
+                customView = view; customViewCallback = callback
+                if (view != null) fullscreenContainer.addView(view, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                fullscreenContainer.visibility = View.VISIBLE; rootScroll.visibility = View.GONE
+            }
+            override fun onHideCustomView() { hideFullscreenView() }
+        }
+    }
+
+    private fun hideFullscreenView() {
+        customView?.let { fullscreenContainer.removeView(it) }
+        fullscreenContainer.visibility = View.GONE; rootScroll.visibility = View.VISIBLE
+        customViewCallback?.onCustomViewHidden(); customView = null; customViewCallback = null
+    }
+
+    private fun loadVideoAuto(rawUrl: String, forceMode: WatchMode?) {
+        val url = WatchUrlHelper.normalizeUrl(rawUrl)
+        if (url.isEmpty()) return
+        audioPlayer.pause()
+        lastDetectedStream = ""; detectedUrlBtn.visibility = View.GONE
+        val mode = forceMode ?: WatchUrlHelper.detectMode(url)
+        watchMode = mode
+        if (mode == WatchMode.EXO) {
+            webView.loadUrl("about:blank"); webView.onPause()
+            webView.visibility = View.GONE; playerView.visibility = View.VISIBLE
+            videoPlayer.setMediaItem(MediaItem.fromUri(url)); videoPlayer.prepare()
+            videoStatusTv.text = "[EXO] Memuat: $url"
+        } else {
+            videoPlayer.stop()
+            playerView.visibility = View.GONE; webView.visibility = View.VISIBLE
+            webView.onResume()
+            val ytId = if (mode == WatchMode.YOUTUBE) WatchUrlHelper.extractYoutubeId(url) else null
+            if (ytId != null) {
+                webView.loadDataWithBaseURL("https://www.youtube.com", WatchPartyTemplates.buildYoutubeHtml(ytId), "text/html", "UTF-8", null)
+                videoStatusTv.text = "[YT] Memuat YouTube ID: $ytId"
+            } else {
+                watchMode = WatchMode.WEB
+                webView.loadUrl(url)
+                videoStatusTv.text = "[WEB] Membuka: $url"
+            }
+        }
+    }
+
+    private fun execPlay(posMs: Long) {
+        if (watchMode == WatchMode.EXO) {
+            if (posMs >= 0L && abs(videoPlayer.currentPosition - posMs) > 1500L) videoPlayer.seekTo(posMs)
+            videoPlayer.play()
+        } else {
+            val sec = if (posMs >= 0L) posMs / 1000.0 else -1.0
+            webView.evaluateJavascript("window.__lhPlay ? window.__lhPlay($sec) : -1", null)
+        }
+    }
+
+    private fun execPause(posMs: Long) {
+        if (watchMode == WatchMode.EXO) {
+            videoPlayer.pause()
+            if (posMs >= 0L && abs(videoPlayer.currentPosition - posMs) > 1500L) videoPlayer.seekTo(posMs)
+        } else {
+            val sec = if (posMs >= 0L) posMs / 1000.0 else -1.0
+            webView.evaluateJavascript("window.__lhPause ? window.__lhPause($sec) : -1", null)
+        }
+    }
+
+    private fun execSeek(posMs: Long) {
+        if (watchMode == WatchMode.EXO) videoPlayer.seekTo(posMs)
+        else webView.evaluateJavascript("window.__lhSeek ? window.__lhSeek(${posMs / 1000.0}) : -1", null)
+    }
+
+    private fun withCurrentVideoPosMs(cb: (Long) -> Unit) {
+        if (watchMode == WatchMode.EXO) { cb(videoPlayer.currentPosition); return }
+        webView.evaluateJavascript("window.__lhPos ? window.__lhPos() : -1") { res ->
+            val sec = res?.trim()?.trim('"')?.toDoubleOrNull() ?: -1.0
+            cb(if (sec >= 0.0) (sec * 1000.0).toLong() else 0L)
+        }
     }
 
     private fun sendSync(msg: String) {
@@ -364,8 +611,7 @@ class MainActivity : Activity() {
     private fun handleSyncMessage(msg: String) {
         when {
             msg.startsWith("MUSIC_PLAY|") -> {
-                val p = msg.split("|")
-                val id = p.getOrNull(1)?.toIntOrNull() ?: return
+                val p = msg.split("|"); val id = p.getOrNull(1)?.toIntOrNull() ?: return
                 playTrackById(id, p.getOrNull(2)?.toLongOrNull() ?: 0L, broadcast = false)
             }
             msg.startsWith("MUSIC_PAUSE|") -> {
@@ -374,21 +620,28 @@ class MainActivity : Activity() {
             }
             msg.startsWith("MUSIC_SEEK|") -> audioPlayer.seekTo(msg.substringAfter("|").toLongOrNull() ?: 0L)
             msg.startsWith("VIDEO_LOAD|") -> {
-                val url = msg.substringAfter("|"); videoUrlInput.setText(url); loadVideoLocal(url)
+                val url = msg.substringAfter("|"); videoUrlInput.setText(url); loadVideoAuto(url, null)
+            }
+            msg.startsWith("VIDEO_LOAD_EXO|") -> {
+                val url = msg.substringAfter("|"); videoUrlInput.setText(url); loadVideoAuto(url, WatchMode.EXO)
+            }
+            msg.startsWith("VIDEO_LOAD_WEB|") -> {
+                val url = msg.substringAfter("|"); videoUrlInput.setText(url); loadVideoAuto(url, WatchMode.WEB)
             }
             msg.startsWith("VIDEO_PLAY|") -> {
                 val pos = msg.substringAfter("|").toLongOrNull() ?: 0L
-                audioPlayer.pause()
-                if (abs(videoPlayer.currentPosition - pos) > 1500L) videoPlayer.seekTo(pos)
-                videoPlayer.play(); videoStatusTv.text = "Film berjalan (sync ${pos / 1000}s)"
+                audioPlayer.pause(); suppressRemoteUntilMs = System.currentTimeMillis() + 1800L
+                execPlay(pos); videoStatusTv.text = "[${watchMode.name}] Jalan (sync ${pos / 1000}s)"
             }
             msg.startsWith("VIDEO_PAUSE|") -> {
                 val pos = msg.substringAfter("|").toLongOrNull() ?: 0L
-                videoPlayer.pause(); videoPlayer.seekTo(pos); videoStatusTv.text = "Film dijeda (sync ${pos / 1000}s)"
+                suppressRemoteUntilMs = System.currentTimeMillis() + 1800L
+                execPause(pos); videoStatusTv.text = "[${watchMode.name}] Dijeda (sync ${pos / 1000}s)"
             }
             msg.startsWith("VIDEO_SEEK|") -> {
                 val pos = msg.substringAfter("|").toLongOrNull() ?: 0L
-                videoPlayer.seekTo(pos); videoStatusTv.text = "Loncat ke ${pos / 1000}s"
+                suppressRemoteUntilMs = System.currentTimeMillis() + 1800L
+                execSeek(pos); videoStatusTv.text = "[${watchMode.name}] Loncat ke ${pos / 1000}s"
             }
         }
     }
@@ -425,7 +678,16 @@ class MainActivity : Activity() {
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
     private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
 
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        if (customView != null) { hideFullscreenView(); return }
+        if (watchMode == WatchMode.WEB && webView.canGoBack()) { webView.goBack(); return }
+        super.onBackPressed()
+    }
+
     override fun onDestroy() {
-        super.onDestroy(); intercom.stop(); stopNetworkOnly(); audioPlayer.release(); videoPlayer.release()
+        super.onDestroy()
+        webView.loadUrl("about:blank"); webView.destroy()
+        intercom.stop(); stopNetworkOnly(); audioPlayer.release(); videoPlayer.release()
     }
 }
