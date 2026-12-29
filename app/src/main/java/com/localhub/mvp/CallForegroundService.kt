@@ -215,6 +215,14 @@ class CallForegroundService : Service() {
         if (!isRunning) return
         isMusicMode = !isMusicMode
         onlineClient?.setMusicMode(isMusicMode)
+        applyAudioRoute(announce = true)
+        if (isOnline && isMusicMode) {
+            mainHandler.postDelayed({
+                if (isRunning && isOnline && isMusicMode) {
+                    applyAudioRoute(announce = false)
+                }
+            }, 350L)
+        }
         if (!isOnline) {
             lastStatus = if (isMusicMode) "Offline: profil Musik dipilih (aktif penuh di Online)"
             else "Offline: profil Jalan dipilih"
@@ -228,6 +236,13 @@ class CallForegroundService : Service() {
 
     private fun cycleRoute(fromButton: Boolean) {
         if (!isRunning) return
+        if (isOnline && isMusicMode) {
+            lastStatus = "Profil Musik memakai jalur Media (pindah ke Jalan untuk Earpiece/BT)"
+            if (fromButton) playTone(ToneGenerator.TONE_PROP_NACK, 120)
+            updateNotification()
+            notifyUi()
+            return
+        }
         routeMode = nextRouteMode(routeMode)
         applyAudioRoute(announce = true)
         if (fromButton) playTone(ToneGenerator.TONE_PROP_BEEP, 110)
@@ -273,7 +288,9 @@ class CallForegroundService : Service() {
                 prevAudioMode = am.mode
                 hasSavedAudioMode = true
             }
-            try { am.mode = AudioManager.MODE_IN_COMMUNICATION } catch (_: Exception) {}
+            if (!(isOnline && isMusicMode)) {
+                try { am.mode = AudioManager.MODE_IN_COMMUNICATION } catch (_: Exception) {}
+            }
             if (!deviceCbRegistered) {
                 try {
                     am.registerAudioDeviceCallback(audioDeviceCallback, mainHandler)
@@ -381,6 +398,24 @@ class CallForegroundService : Service() {
         val am = audioManager ?: return
         val prevLabel = activeRouteLabel
         try {
+            if (isOnline && isMusicMode) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    try { am.clearCommunicationDevice() } catch (_: Exception) {}
+                } else {
+                    stopScoSafe(am)
+                    am.isSpeakerphoneOn = false
+                }
+                am.mode = AudioManager.MODE_NORMAL
+                activeRouteLabel = "Media"
+                if (announce || prevLabel != activeRouteLabel) {
+                    updateNotification()
+                    notifyUi()
+                }
+                return
+            }
+            if (am.mode != AudioManager.MODE_IN_COMMUNICATION) {
+                am.mode = AudioManager.MODE_IN_COMMUNICATION
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 val devs = am.availableCommunicationDevices
                 val bt = devs.firstOrNull { isBluetoothType(it.type) }
